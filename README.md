@@ -37,7 +37,7 @@ Siga a sequência abaixo no terminal (PowerShell) a partir da raiz do projeto:
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 
-### 2. Instala todas as dependências
+### 2. Instala todas as dependências``
 ```powershell:
 pip install --upgrade pip
 pip install -r requirements.txt
