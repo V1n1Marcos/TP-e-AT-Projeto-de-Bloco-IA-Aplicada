@@ -38,24 +38,24 @@ python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 
 ### 2. Instala todas as dependências
-'' powershell:
+```powershell:
 pip install --upgrade pip
 pip install -r requirements.txt
 
 ### 3. Baixa os Modelos de I.A. para execução local
-'' powershell:
+```powershell:
 python baixar_modelo.py
 
 ### 4. Realiza a Coleta dos Dados textuais via Web Scrapping
-'' powershell:
+```powershell:
 python scrapping.py
 
 ### 5. Inicia o servidor backend(Fastapi + Uvicorn)
-'' powershell:
+```powershell:
 uvicorn api:app --reload
 
 ### 6. Valida a API com testes automatizados
-'' powershell:
+```powershell:
 python test_api.py
 obs: Abra um segundo terminal na raiz do projeto, ative o .venv novamente e rode a suíte de testes para confirmar que os modelos e os tratamentos de erro (200, 400, 404, 422) estão operando corretamente.
 A saída deve ser esta:
