@@ -32,14 +32,14 @@ A plataforma atende **consumidores residenciais, pequenos gestores de energia e 
 
 Siga a sequência abaixo no terminal (PowerShell) a partir da raiz do projeto:
 
-Passo 1. Criar e ativar o ambiente virtual (`.venv`)
+### Passo 1. Criar e ativar o ambiente virtual (`.venv`)
 ```powershell:
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 
 ---
 
-Passo 2. Instala todas as dependências``
+Passo 2. Instala todas as dependências
 ```powershell:
 pip install --upgrade pip
 pip install -r requirements.txt
