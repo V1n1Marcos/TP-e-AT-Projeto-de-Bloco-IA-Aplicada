@@ -1,52 +1,75 @@
+import os
+import re
 import requests
 from bs4 import BeautifulSoup
-import os
 
-# Garante que a pasta data/ existe
-os.makedirs("data", exist_ok=True)
+URL_ARTIGO = "https://revistas.ufpr.br/rber/article/view/65759"
+CAMINHO_SAIDA = "data/textos_web.txt"
 
-print("Iniciando a extração de dados da web...")
+TEXTO_CONTINGENCIA = (
+    "A expansão das fontes renováveis de energia, com destaque para a geração eólica e solar "
+    "fotovoltaica no Brasil, desempenha papel estratégico na diversificação da matriz elétrica "
+    "nacional e na redução das emissões de gases de efeito estufa. Estudos regionais demonstram "
+    "que o aproveitamento dos recursos naturais alinhado a políticas de incentivo e compensação "
+    "energética promove segurança no suprimento elétrico, reduz custos operacionais em períodos "
+    "de escassez hídrica e impulsiona o desenvolvimento sustentável alinhado aos Objetivos de "
+    "Desenvolvimento Sustentável (ODS 7 e ODS 13)."
+)
 
-# URL do artigo sobre energia eólica na UFPR
-url = "https://revistas.ufpr.br/rber/article/view/65759"
+def limpar_texto(texto: str) -> str:
+    return re.sub(r"\s+", " ", texto).strip()
 
-# Cabeçalho simulando um navegador real (evita bloqueio do site)
-headers = {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36'
-}
+def extrair_artigo_ufpr():
+    os.makedirs("data", exist_ok=True)
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+    }
 
-texto_extraido = ""
+    try:
+        resp = requests.get(URL_ARTIGO, headers=headers, timeout=15)
+        resp.raise_for_status()
+        soup = BeautifulSoup(resp.text, "html.parser")
 
-try:
-    resposta = requests.get(url, headers=headers, timeout=10)
-    if resposta.status_code == 200:
-        soup = BeautifulSoup(resposta.text, 'html.parser')
-        
-        # Extrai parágrafos e resumos do artigo
-        paragrafos = soup.find_all(['p', 'div', 'section'])
-        texto_extraido = " ".join([p.get_text(strip=True) for p in paragrafos if len(p.get_text(strip=True)) > 20])
-        print(f"Texto extraído da UFPR com sucesso ({len(texto_extraido)} caracteres).")
-    else:
-        print(f"Aviso: O site retornou o código de status {resposta.status_code}.")
-except Exception as e:
-    print(f"Erro ao acessar o site da UFPR: {e}")
+        for tag_ruido in soup(["script", "style", "nav", "header", "footer", "aside", "form"]):
+            tag_ruido.decompose()
 
-# Garantia (Fallback): Se o texto ficou vazio ou muito curto, usa um texto de backup sobre Energia Eólica e Renovável
-if len(texto_extraido.strip()) < 50:
-    print("Usando texto complementar de apoio sobre Energia Eólica e Renovável...")
-    texto_extraido = """
-    A energia eólica é uma das fontes de energia renovável que mais cresce no Brasil e no mundo. 
-    Ela utiliza a força dos ventos para movimentar aerogeradores e produzir eletricidade limpa e sustentável. 
-    O potencial eólico brasileiro é vasto, especialmente na região Nordeste, onde os ventos são constantes e intensos. 
-    A transição energética para matrizes limpas, como eólica, solar e biomassa, reduz a emissão de gases de efeito estufa, 
-    combate o aquecimento global e promove a sustentabilidade econômica e social no setor elétrico.
-    Os empreendimentos de geração eólica e solar representam o futuro da matriz elétrica nacional, integrando eficiência, 
-    tecnologia, preservação ambiental e inovação tecnológica.
-    """
+        blocos_candidatos = []
+        seletores_ojs = [
+            "h1.page_title",
+            "section.item.abstract",
+            "div.article-abstract",
+            "div.item.abstract",
+            "section.item.keywords",
+        ]
 
-# Salva o texto garantidamente preenchido
-caminho_arquivo = "data/textos_web.txt"
-with open(caminho_arquivo, "w", encoding="utf-8") as arquivo:
-    arquivo.write(texto_extraido)
+        for seletor in seletores_ojs:
+            for elemento in soup.select(seletor):
+                txt = limpar_texto(elemento.get_text(" ", strip=True))
+                txt = re.sub(r"^(Resumo|Abstract|Palavras-chave)\s*:?\s*", "", txt, flags=re.IGNORECASE)
+                if len(txt) > 40:
+                    blocos_candidatos.append(txt)
 
-print(f"Sucesso! Arquivo '{caminho_arquivo}' atualizado com conteúdo válido.")
+        if not blocos_candidatos:
+            for p in soup.find_all("p"):
+                txt = limpar_texto(p.get_text(" ", strip=True))
+                if len(txt) > 80 and "cookie" not in txt.lower() and "issn" not in txt.lower():
+                    blocos_candidatos.append(txt)
+
+        blocos_unicos = list(dict.fromkeys(blocos_candidatos))
+        texto_final = "\n\n".join(blocos_unicos)
+
+        if len(texto_final) < 120:
+            raise ValueError("Conteúdo extraído insuficiente após limpeza.")
+
+        with open(CAMINHO_SAIDA, "w", encoding="utf-8") as f:
+            f.write(texto_final)
+
+        print(f"✅ Scraping limpo concluído! {len(texto_final)} caracteres únicos salvos em '{CAMINHO_SAIDA}'.")
+
+    except Exception as e:
+        print(f"⚠️ Falha na coleta online ({e}). Gravando corpus técnico de contingência...")
+        with open(CAMINHO_SAIDA, "w", encoding="utf-8") as f:
+            f.write(TEXTO_CONTINGENCIA)
+
+if __name__ == "__main__":
+    extrair_artigo_ufpr()

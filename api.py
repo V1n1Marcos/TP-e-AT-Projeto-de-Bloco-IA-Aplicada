@@ -21,9 +21,6 @@ from transformers import (
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("API_Energia_Renovavel")
 
-# ==============================================================================
-# ESTADO GLOBAL GERENCIADO & POOL DE THREADS REUTILIZÁVEL
-# ==============================================================================
 PASTA_SENTIMENTO = "./modelo_local"
 PASTA_SUMARIZACAO = "./modelo_sumarizacao"
 CAMINHO_CSV_CAPACIDADE = "data/capacidade-instalada-geracao-uf.csv"
@@ -33,32 +30,41 @@ executor_ia = ThreadPoolExecutor(max_workers=2)
 modelos_estado: Dict[str, Any] = {
     "sentimento": None,
     "erro_sentimento": None,
-    "sumarizacao": None,
+    "sum_tokenizer": None,
+    "sum_model": None,
     "erro_sumarizacao": None,
 }
 
-def _carregar_pipeline(pasta: str, tarefa: str, classe_modelo: Any) -> tuple[Any, Optional[str]]:
-    if not os.path.exists(pasta):
-        return None, f"Diretório '{pasta}' não encontrado."
-    try:
-        tok = AutoTokenizer.from_pretrained(pasta, local_files_only=True)
-        mod = classe_modelo.from_pretrained(pasta, local_files_only=True)
-        return pipeline(tarefa, model=mod, tokenizer=tok), None
-    except Exception as exc:
-        return None, f"Falha ao inicializar modelo em '{pasta}': {exc}"
-
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    modelos_estado["sentimento"], modelos_estado["erro_sentimento"] = _carregar_pipeline(
-        PASTA_SENTIMENTO, "sentiment-analysis", AutoModelForSequenceClassification
-    )
-    modelos_estado["sumarizacao"], modelos_estado["erro_sumarizacao"] = _carregar_pipeline(
-        PASTA_SUMARIZACAO, "summarization", AutoModelForSeq2SeqLM
-    )
+    # 1. Carregamento do modelo de sentimento (DistilBERT)
+    if os.path.exists(PASTA_SENTIMENTO):
+        try:
+            tok_sent = AutoTokenizer.from_pretrained(PASTA_SENTIMENTO, local_files_only=True)
+            mod_sent = AutoModelForSequenceClassification.from_pretrained(PASTA_SENTIMENTO, local_files_only=True)
+            modelos_estado["sentimento"] = pipeline("sentiment-analysis", model=mod_sent, tokenizer=tok_sent)
+        except Exception as exc:
+            modelos_estado["erro_sentimento"] = f"Falha ao inicializar sentimento: {exc}"
+    else:
+        modelos_estado["erro_sentimento"] = f"Diretório '{PASTA_SENTIMENTO}' não encontrado."
+
+    # 2. Carregamento direto do modelo de sumarização (PTT5) via Tokenizer + Model.generate()
+    # Compatível tanto com transformers 4.x quanto 5.x (não depende da task 'summarization' removida no v5)
+    if os.path.exists(PASTA_SUMARIZACAO):
+        try:
+            modelos_estado["sum_tokenizer"] = AutoTokenizer.from_pretrained(PASTA_SUMARIZACAO, local_files_only=True)
+            mod_sum = AutoModelForSeq2SeqLM.from_pretrained(PASTA_SUMARIZACAO, local_files_only=True)
+            mod_sum.eval()
+            modelos_estado["sum_model"] = mod_sum
+        except Exception as exc:
+            modelos_estado["erro_sumarizacao"] = f"Falha ao inicializar sumarização: {exc}"
+    else:
+        modelos_estado["erro_sumarizacao"] = f"Diretório '{PASTA_SUMARIZACAO}' não encontrado."
+
     logger.info(
         "Inicialização concluída | Sentimento: %s | Sumarização: %s",
-        bool(modelos_estado["sentimento"]),
-        bool(modelos_estado["sumarizacao"]),
+        modelos_estado["sentimento"] is not None,
+        modelos_estado["sum_model"] is not None,
     )
     yield
     executor_ia.shutdown(wait=False)
@@ -66,21 +72,18 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="API de Energia Renovável + NLP & Sumarização Local",
-    description="API RESTful otimizada com cache em memória, lifespan gerenciado e inferência HuggingFace offline.",
-    version="5.1.0",
+    description="API RESTful com inferência HuggingFace offline compatível com Transformers 4.x e 5.x.",
+    version="5.2.0",
     lifespan=lifespan,
 )
 
-# ==============================================================================
-# CACHE DE DADOS EM MEMÓRIA
-# ==============================================================================
 @lru_cache(maxsize=1)
 def _ler_csv_capacidade_cached(mtime: float) -> pd.DataFrame:
     df = pd.read_csv(CAMINHO_CSV_CAPACIDADE, encoding="latin1", sep=";")
     return df.where(pd.notnull(df), None)
 
 # ==============================================================================
-# SCHEMAS DE ENTRADA, SAÍDA E ERRO PADRONIZADO (PYDANTIC)
+# SCHEMAS PYDANTIC
 # ==============================================================================
 class ErroDetalhadoResponse(BaseModel):
     status: str = "Erro"
@@ -90,18 +93,18 @@ class ErroDetalhadoResponse(BaseModel):
     sugestao_resolucao: str
 
 class NovoRegistroRequest(BaseModel):
-    uf: str = Field(..., min_length=2, max_length=2, description="Sigla do estado (ex: BA, SP)")
-    fonte: str = Field(..., min_length=3, description="Tipo de fonte energética (ex: Solar, Eólica)")
-    capacidade_mw: float = Field(..., gt=0, description="Capacidade instalada em Megawatts")
-    ano: int = Field(..., ge=2000, le=2030, description="Ano de referência entre 2000 e 2030")
+    uf: str = Field(..., min_length=2, max_length=2)
+    fonte: str = Field(..., min_length=3)
+    capacidade_mw: float = Field(..., gt=0)
+    ano: int = Field(..., ge=2000, le=2030)
 
 class TextoEntradaRequest(BaseModel):
-    texto: str = Field(..., min_length=3, description="Texto em português para classificação de sentimento")
+    texto: str = Field(..., min_length=3)
 
 class SumarizacaoRequest(BaseModel):
-    texto: str = Field(..., min_length=50, description="Artigo ou relatório técnico com no mínimo 50 caracteres")
-    tamanho_maximo: int = Field(default=130, ge=30, le=300, description="Limite máximo de tokens do resumo")
-    tamanho_minimo: int = Field(default=30, ge=10, le=150, description="Limite mínimo de tokens do resumo")
+    texto: str = Field(..., min_length=50)
+    tamanho_maximo: int = Field(default=130, ge=30, le=300)
+    tamanho_minimo: int = Field(default=30, ge=10, le=150)
 
 class StatusResponse(BaseModel):
     status: str
@@ -204,43 +207,20 @@ async def global_unexpected_exception_handler(request: Request, exc: Exception):
     )
 
 # ==============================================================================
-# UTILITÁRIO DE INFERÊNCIA COM TIMEOUT E INFERENCE_MODE
-# ==============================================================================
-def _executar_inferencia(pipe: Any, entrada: str, timeout_seg: float, **kwargs) -> Any:
-    def _rodar():
-        with torch.inference_mode():
-            return pipe(entrada, **kwargs)[0]
-
-    try:
-        return executor_ia.submit(_rodar).result(timeout=timeout_seg)
-    except FuturesTimeoutError:
-        raise HTTPException(
-            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
-            detail=f"O modelo excedeu o tempo limite de {int(timeout_seg)} segundos em CPU.",
-        )
-    except Exception as exc:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Falha interna durante a inferência local: {exc}",
-        )
-
-# ==============================================================================
 # ROTAS DA API
 # ==============================================================================
-@app.get("/", response_model=StatusResponse, summary="Status da API e dos modelos locais")
+@app.get("/", response_model=StatusResponse)
 def home():
     sent_ok = modelos_estado["sentimento"] is not None
-    sum_ok = modelos_estado["sumarizacao"] is not None
-    
+    sum_ok = modelos_estado["sum_model"] is not None
     txt_sent = "Sentimento: OK" if sent_ok else f"Sentimento: Indisponível ({modelos_estado['erro_sentimento']})"
     txt_sum = "Sumarização: OK" if sum_ok else f"Sumarização: Indisponível ({modelos_estado['erro_sumarizacao']})"
-    
     return StatusResponse(
         status="API Online",
         modelo_sentimento_carregado=sent_ok,
         modelo_sumarizacao_carregado=sum_ok,
         detalhe_modelos=f"{txt_sent} | {txt_sum}",
-        versao_api="5.1.0",
+        versao_api="5.2.0",
         endpoints_disponiveis=[
             "/docs",
             "/dados/capacidade",
@@ -251,7 +231,7 @@ def home():
         ],
     )
 
-@app.get("/dados/capacidade", response_model=CapacidadeResponse, summary="Consulta capacidade instalada da ANEEL por UF")
+@app.get("/dados/capacidade", response_model=CapacidadeResponse)
 def obter_capacidade(uf: Optional[str] = None):
     if not os.path.exists(CAMINHO_CSV_CAPACIDADE):
         raise HTTPException(status_code=404, detail="Base 'capacidade-instalada-geracao-uf.csv' não encontrada.")
@@ -275,7 +255,7 @@ def obter_capacidade(uf: Optional[str] = None):
         dados=df.head(100).to_dict(orient="records"),
     )
 
-@app.get("/dados/resumo-texto", response_model=TextoScrapingResponse, summary="Retorna o corpus textual extraído via Web Scraping")
+@app.get("/dados/resumo-texto", response_model=TextoScrapingResponse)
 def obter_texto_scraping():
     if not os.path.exists(CAMINHO_TXT_SCRAPING):
         raise HTTPException(status_code=404, detail="Arquivo 'data/textos_web.txt' não encontrado.")
@@ -294,7 +274,7 @@ def obter_texto_scraping():
         conteudo_completo=conteudo,
     )
 
-@app.post("/dados/registrar", response_model=RegistroResponse, summary="Registra novos dados de potencial energético")
+@app.post("/dados/registrar", response_model=RegistroResponse)
 def registrar_dados(registro: NovoRegistroRequest):
     if not registro.uf.isalpha():
         raise HTTPException(status_code=400, detail="A sigla da UF deve conter apenas letras.")
@@ -304,7 +284,7 @@ def registrar_dados(registro: NovoRegistroRequest):
         dados_validados=registro,
     )
 
-@app.post("/processar_texto", response_model=ProcessamentoTextoResponse, summary="Classificação de sentimento local (DistilBERT)")
+@app.post("/processar_texto", response_model=ProcessamentoTextoResponse)
 def processar_texto(payload: TextoEntradaRequest):
     pipe = modelos_estado["sentimento"]
     if pipe is None:
@@ -315,9 +295,19 @@ def processar_texto(payload: TextoEntradaRequest):
         raise HTTPException(status_code=400, detail="O texto enviado contém menos de 3 caracteres válidos.")
 
     texto_cortado = texto_limpo[:512]
-    inferencia = _executar_inferencia(pipe, texto_cortado, timeout_seg=15.0)
-    score = round(float(inferencia["score"]), 4)
 
+    def _inferir_sentimento():
+        with torch.inference_mode():
+            return pipe(texto_cortado)[0]
+
+    try:
+        inferencia = executor_ia.submit(_inferir_sentimento).result(timeout=15.0)
+    except FuturesTimeoutError:
+        raise HTTPException(status_code=504, detail="O modelo excedeu o tempo limite de 15 segundos em CPU.")
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Falha interna na classificação: {exc}")
+
+    score = round(float(inferencia["score"]), 4)
     return ProcessamentoTextoResponse(
         status="Processado com sucesso (Execução Local Offline)",
         tipo_analise="Classificação de Sentimento (NLP)",
@@ -331,15 +321,11 @@ def processar_texto(payload: TextoEntradaRequest):
         ),
     )
 
-@app.post(
-    "/sumarizar_texto",
-    response_model=SumarizacaoResponse,
-    responses={400: {"model": ErroDetalhadoResponse}, 503: {"model": ErroDetalhadoResponse}, 504: {"model": ErroDetalhadoResponse}},
-    summary="Automação de sumarização de artigos e relatórios (PTT5 Local)",
-)
+@app.post("/sumarizar_texto", response_model=SumarizacaoResponse)
 def sumarizar_texto(payload: SumarizacaoRequest):
-    pipe = modelos_estado["sumarizacao"]
-    if pipe is None:
+    tok = modelos_estado["sum_tokenizer"]
+    mod = modelos_estado["sum_model"]
+    if tok is None or mod is None:
         raise HTTPException(status_code=503, detail=f"Serviço de sumarização indisponível: {modelos_estado['erro_sumarizacao']}")
 
     texto_limpo = payload.texto.strip()
@@ -347,16 +333,29 @@ def sumarizar_texto(payload: SumarizacaoRequest):
         raise HTTPException(status_code=400, detail="Envie um texto com pelo menos 50 caracteres válidos para gerar um resumo.")
 
     texto_entrada = texto_limpo[:1500]
-    resultado = _executar_inferencia(
-        pipe,
-        f"resumir: {texto_entrada}",
-        timeout_seg=30.0,
-        max_length=payload.tamanho_maximo,
-        min_length=payload.tamanho_minimo,
-        do_sample=False,
-    )
+    prompt = f"resumir: {texto_entrada}"
 
-    resumo = resultado["summary_text"].strip()
+    def _gerar_resumo() -> str:
+        with torch.inference_mode():
+            inputs = tok(prompt, return_tensors="pt", max_length=512, truncation=True)
+            output_ids = mod.generate(
+                inputs["input_ids"],
+                attention_mask=inputs["attention_mask"],
+                max_length=payload.tamanho_maximo,
+                min_length=payload.tamanho_minimo,
+                num_beams=4,
+                no_repeat_ngram_size=3,
+                early_stopping=True,
+            )
+            return tok.decode(output_ids[0], skip_special_tokens=True).strip()
+
+    try:
+        resumo = executor_ia.submit(_gerar_resumo).result(timeout=30.0)
+    except FuturesTimeoutError:
+        raise HTTPException(status_code=504, detail="O modelo de sumarização excedeu o tempo limite de 30 segundos em CPU.")
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Falha interna durante a sumarização local: {exc}")
+
     reducao = max(0.0, (1 - (len(resumo) / len(texto_entrada))) * 100)
 
     return SumarizacaoResponse(
