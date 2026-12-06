@@ -33,7 +33,7 @@ A plataforma atende **consumidores residenciais, pequenos gestores de energia e 
 Siga a sequência abaixo no terminal (PowerShell) a partir da raiz do projeto:
 
 ### 1. Criar e ativar o ambiente virtual (`.venv`)
-no powershell:
+''' powershell:
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 
