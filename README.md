@@ -32,31 +32,29 @@ A plataforma atende **consumidores residenciais, pequenos gestores de energia e 
 
 Siga a sequência abaixo no terminal (PowerShell) a partir da raiz do projeto:
 
-### Passo 1. Criar e ativar o ambiente virtual (`.venv`)
-```powershell:
+### 1. Criar e ativar o ambiente virtual (`.venv`)
+```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 
----
-
-Passo 2. Instala todas as dependências
+### 2. Instala todas as dependências
 ```powershell:
 pip install --upgrade pip
 pip install -r requirements.txt
 
-Passo 3. Baixa os Modelos de I.A. para execução local
+### 3. Baixa os Modelos de I.A. para execução local
 ```powershell:
 python baixar_modelo.py
 
-Passo 4. Realiza a Coleta dos Dados textuais via Web Scrapping
+### 4. Realiza a Coleta dos Dados textuais via Web Scrapping
 ```powershell:
 python scrapping.py
 
-Passo 5. Inicia o servidor backend(Fastapi + Uvicorn)
+### 5. Inicia o servidor backend(Fastapi + Uvicorn)
 ```powershell:
 uvicorn api:app --reload
 
-Passo 6. Valida a API com testes automatizados
+### 6. Valida a API com testes automatizados
 ```powershell:
 python test_api.py
 obs: Abra um segundo terminal na raiz do projeto, ative o .venv novamente e rode a suíte de testes para confirmar que os modelos e os tratamentos de erro (200, 400, 404, 422) estão operando corretamente.
@@ -76,6 +74,6 @@ A saída deve ser esta:
 5. Testando Tratamento de Erro - UF Inexistente (404)...
 404 {'status': 'Erro', 'codigo_http': 404, 'tipo_erro': 'Erro HTTP 404', 'mensagem': "Nenhum registro encontrado para a UF 'XX'.", 'sugestao_resolucao': "Verifique se o parâmetro existe ou se 'python scrapping.py' foi executado."}
 
-Passo 8. Inicia o Dashboard Executivo(streamlit)
+### 7. Inicia o Dashboard Executivo(streamlit)
 powershell:
 streamlit run app.py
