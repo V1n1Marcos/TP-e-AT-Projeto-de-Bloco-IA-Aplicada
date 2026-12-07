@@ -5,7 +5,7 @@ Solução analítica ponta a ponta desenvolvida sob os frameworks **TDSP (Team D
 ---
 
 ## 📑 Documentação Oficial e Evidências
-- 📜 **[Project Charter (v3.0 - Final)](Project%20Charter.md):** Definição do problema de negócio, público-alvo, alinhamento aos ODS/ESG e ciclo completo do TDSP com os modelos locais já implantados.
+- 📜 **[Project Charter (v4.0 - Final)](Project%20Charter.md):** Definição do problema de negócio, público-alvo, alinhamento aos ODS/ESG e ciclo completo do TDSP com os modelos locais já implantados.
 - 📊 **[Data Summary Report (v2.0 - Final)](Data%20Summary%20Report.md):** Inventário das bases reais da ANEEL (`MdaPotenciaInstaladakW`), pipeline de Web Scraping limpo da UFPR, contratos JSON e fluxo de transformação em insights.
 - 🧪 **[Evidência de Testes Automatizados](evidencia_test_api.txt):** Registro real da execução do `test_api.py` validando inferências locais e tratamento de exceções HTTP (`200`, `400`, `404`, `422`).
 
