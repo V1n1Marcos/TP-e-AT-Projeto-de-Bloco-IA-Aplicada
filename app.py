@@ -558,49 +558,7 @@ def pagina_visualizacao():
 
         st.metric("Total de Empreendimentos Filtrados", len(df_filtrado2))
         st.dataframe(df_filtrado2, use_container_width=True)
-    st.title("📊 Exploração Granular das Bases (ANEEL até 2025)")
-    df_energia1, df_energia2 = carregar_dados()
-
-    if df_energia1.empty and df_energia2.empty:
-        st.error("Arquivos CSV não encontrados na pasta 'data/'. Verifique se os arquivos existem.")
-        return
-
-    tabela_selecionada = st.radio(
-        "Selecione a base de dados para análise:",
-        ["Capacidade Instalada por UF", "Empreendimentos de Geração Diária"],
-        horizontal=True,
-    )
-
-    if tabela_selecionada == "Capacidade Instalada por UF" and not df_energia1.empty:
-        col1, col2 = st.columns(2)
-        coluna_uf = detectar_coluna_uf(df_energia1)
-        coluna_ano = detectar_coluna_ano(df_energia1)
-
-        with col1:
-            ufs_sel = st.multiselect("Filtrar por Estado (UF):", options=sorted(df_energia1[coluna_uf].dropna().astype(str).unique()))
-        with col2:
-            anos_sel = (
-                st.multiselect(f"Filtrar por Ano de Referência ({coluna_ano} <= 2025):", options=sorted(df_energia1[coluna_ano].dropna().unique()))
-                if coluna_ano else []
-            )
-
-        mascara = pd.Series(True, index=df_energia1.index)
-        if ufs_sel:
-            mascara &= df_energia1[coluna_uf].astype(str).isin(ufs_sel)
-        if anos_sel and coluna_ano:
-            mascara &= df_energia1[coluna_ano].isin(anos_sel)
-
-        df_filtrado = df_energia1[mascara]
-        st.metric("Total de Registros Filtrados (até 2025)", len(df_filtrado))
-        st.dataframe(df_filtrado, use_container_width=True)
-
-    elif tabela_selecionada == "Empreendimentos de Geração Diária" and not df_energia2.empty:
-        coluna_uf2 = detectar_coluna_uf(df_energia2)
-        ufs_sel2 = st.multiselect("Filtrar por Estado (UF):", options=sorted(df_energia2[coluna_uf2].dropna().astype(str).unique()))
-        df_filtrado2 = df_energia2[df_energia2[coluna_uf2].astype(str).isin(ufs_sel2)] if ufs_sel2 else df_energia2
-
-        st.metric("Total de Empreendimentos Filtrados", len(df_filtrado2))
-        st.dataframe(df_filtrado2, use_container_width=True)
+    
 
 # ==============================================================================
 # PÁGINA 5: UPLOAD E DOWNLOAD
