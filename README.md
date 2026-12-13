@@ -16,6 +16,7 @@ Solução analítica ponta a ponta desenvolvida sob os frameworks **TDSP (Team D
 A plataforma atende **consumidores residenciais, pequenos gestores de energia e pesquisadores** que enfrentam barreiras para interpretar planilhas técnicas governamentais e artigos científicos extensos:
 - **ODS 7 (Energia Limpa e Acessível) & ODS 13 (Ação Contra a Mudança Global do Clima):** Evidencia a expansão real da potência instalada (`MdaPotenciaInstaladakW`) por estado e sintetiza pesquisas sobre geração solar e eólica.
 - **ODS 12 (Consumo e Produção Responsáveis) & ESG:** Transforma dados brutos em resumos executivos e recomendações práticas de eficiência energética, rodando 100% localmente (*on-premise/offline*) com rastreabilidade e governança.
+- **ODS 13 – Ação Contra a Mudança Global do Clima:** Contribui para estratégias de descarbonização e sensibilização quanto aos impactos climáticos da geração elétrica.
 
 ---
 
