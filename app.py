@@ -1,14 +1,14 @@
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, Optional, Tuple
 import os
-
+import unicodedata
 import pandas as pd
 import requests
 import streamlit as st
 
 st.set_page_config(
     page_title="Dashboard Final - Energia Renovável & IA",
-    page_icon="🌱",
+    page_icon="⚡",
     layout="wide",
 )
 
@@ -16,6 +16,7 @@ API_BASE_URL = "http://127.0.0.1:8000"
 CAMINHO_CAPACIDADE = "data/capacidade-instalada-geracao-uf.csv"
 CAMINHO_SIGA = "data/siga-empreendimentos-geracao-diario.csv"
 CAMINHO_TEXTO_WEB = "data/textos_web.txt"
+ANO_LIMITE_FECHADO = 2025
 
 TEXTO_FALLBACK_ARTIGO = (
     "A expansão da geração distribuída por meio de sistemas solares fotovoltaicos no Brasil "
@@ -29,14 +30,102 @@ TEXTO_FALLBACK_ARTIGO = (
 def obter_sessao_http() -> requests.Session:
     return requests.Session()
 
+def ler_csv_robusto(caminho: str) -> pd.DataFrame:
+    """Lê arquivos CSV da ANEEL testando encodings e separadores comuns sem falhar."""
+    if not os.path.exists(caminho):
+        return pd.DataFrame()
+
+    for enc in ("latin1", "utf-8-sig", "utf-8", "cp1252"):
+        for sep in (";", ","):
+            try:
+                df = pd.read_csv(caminho, encoding=enc, sep=sep, low_memory=False)
+                if df.shape[1] > 1:
+                    df.columns = [str(c).strip() for c in df.columns]
+                    return df
+            except Exception:
+                continue
+    return pd.DataFrame()
+
+def detectar_coluna_uf(df: pd.DataFrame) -> str:
+    return next((c for c in df.columns if "SigUF" in c or c.upper() == "UF" or "UF" in c), df.columns[0])
+
+def detectar_coluna_ano(df: pd.DataFrame) -> Optional[str]:
+    col = next((c for c in df.columns if "AnoReferencia" in c or "AnoRef" in c), None)
+    if not col:
+        col = next((c for c in df.columns if ("Ano" in c or "ano" in c) and "Geracao" not in c), None)
+    return col
+
+def detectar_coluna_mes(df: pd.DataFrame) -> Optional[str]:
+    return next((c for c in df.columns if "MesReferencia" in c or "MesRef" in c or c.lower() == "mes"), None)
+
+import unicodedata
+
+def _normalizar_texto(txt: str) -> str:
+    return "".join(
+        c for c in unicodedata.normalize("NFD", str(txt).lower())
+        if unicodedata.category(c) != "Mn"
+    )
+
+def converter_coluna_numerica(serie: pd.Series) -> pd.Series:
+    """Converte strings numéricas brasileiras (1.234,56) ou americanas (1234.56) para float sem zerar os dados."""
+    if pd.api.types.is_numeric_dtype(serie):
+        return serie.fillna(0.0).astype(float)
+
+    s = serie.astype(str).str.strip()
+    # Se tiver vírgula, trata como formato brasileiro (tira ponto de milhar e troca vírgula por ponto)
+    tem_virgula = s.str.contains(",", regex=False)
+    s_br = s.str.replace(".", "", regex=False).str.replace(",", ".", regex=False)
+    s_final = s_br.where(tem_virgula, s)
+    return pd.to_numeric(s_final, errors="coerce").fillna(0.0)
+
+def detectar_coluna_potencia(df: pd.DataFrame) -> Optional[str]:
+    """Encontra a coluna de potência que realmente contém valores maiores que zero."""
+    candidatas = []
+    for col in df.columns:
+        norm = _normalizar_texto(col)
+        if any(chave in norm for chave in ("mdapotenciainstaladakw", "potenciainstalada", "potencia", "mw", "kw")):
+            if "data" not in norm and "tipo" not in norm and "sig" not in norm and "nom" not in norm:
+                candidatas.append(col)
+
+    # Prioriza a coluna exata da ANEEL se ela tiver valores > 0
+    for col in candidatas:
+        if "mdapotenciainstaladakw" in _normalizar_texto(col):
+            if converter_coluna_numerica(df[col]).sum() > 0:
+                return col
+
+    # Caso contrário, pega a primeira candidata que tenha soma > 0
+    for col in candidatas:
+        if converter_coluna_numerica(df[col]).sum() > 0:
+            return col
+
+    # Fallback: pega qualquer coluna numérica que não seja ano nem mês
+    for col in df.columns:
+        norm = _normalizar_texto(col)
+        if "ano" not in norm and "mes" not in norm and "id" not in norm:
+            vals = converter_coluna_numerica(df[col])
+            if vals.sum() > 0:
+                return col
+
+    return candidatas[0] if candidatas else None
+
+def filtrar_ate_2025(df: pd.DataFrame) -> pd.DataFrame:
+    """Mantém apenas registros até o ano fechado de 2025."""
+    if df.empty:
+        return df
+    col_ano = detectar_coluna_ano(df)
+    if col_ano:
+        df_copy = df.copy()
+        df_copy[col_ano] = pd.to_numeric(df_copy[col_ano], errors="coerce")
+        df_filtrado = df_copy[df_copy[col_ano] <= ANO_LIMITE_FECHADO]
+        if not df_filtrado.empty:
+            return df_filtrado
+    return df
+
 @st.cache_data
 def carregar_dados() -> Tuple[pd.DataFrame, pd.DataFrame]:
-    try:
-        df1 = pd.read_csv(CAMINHO_CAPACIDADE, encoding="latin1", sep=";")
-        df2 = pd.read_csv(CAMINHO_SIGA, encoding="utf-8", sep=";")
-        return df1, df2
-    except FileNotFoundError:
-        return pd.DataFrame(), pd.DataFrame()
+    df1 = filtrar_ate_2025(ler_csv_robusto(CAMINHO_CAPACIDADE))
+    df2 = filtrar_ate_2025(ler_csv_robusto(CAMINHO_SIGA))
+    return df1, df2
 
 @st.cache_data
 def carregar_texto_scraping() -> str:
@@ -55,7 +144,7 @@ def verificar_status_api() -> Tuple[bool, Dict[str, Any]]:
         pass
     return False, {}
 
-def chamar_api_post(endpoint: str, payload: Dict[str, Any], timeout: int = 30) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+def chamar_api_post(endpoint: str, payload: Dict[str, Any], timeout: int = 35) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
     try:
         resp = obter_sessao_http().post(f"{API_BASE_URL}{endpoint}", json=payload, timeout=timeout)
         if resp.status_code == 200:
@@ -88,56 +177,52 @@ def exibir_erro_api(erro: Dict[str, Any]) -> None:
     if "sugestao_resolucao" in erro:
         st.info(f"💡 **Como resolver:** {erro['sugestao_resolucao']}")
 
-def detectar_coluna_uf(df: pd.DataFrame) -> str:
-    return next((c for c in df.columns if "SigUF" in c or "UF" in c), df.columns[0])
+def obter_potencia_recente_por_uf(df: pd.DataFrame, top_n: Optional[int] = 10) -> Tuple[pd.Series, str]:
+    """Filtra o último mês fechado até 2025 e soma MdaPotenciaInstaladakW (convertida para MW) por UF."""
+    if df.empty:
+        return pd.Series(dtype=float), "Sem dados"
 
-def detectar_coluna_ano(df: pd.DataFrame) -> Optional[str]:
-    col = next((c for c in df.columns if "AnoReferencia" in c or "AnoRef" in c), None)
-    if not col:
-        col = next((c for c in df.columns if ("Ano" in c or "ano" in c) and "Geracao" not in c), None)
-    return col
-
-def obter_potencia_recente_por_uf(df: pd.DataFrame) -> Tuple[pd.Series, str]:
-    """Filtra o período mais recente e soma MdaPotenciaInstaladakW (convertida para MW) por UF."""
     col_uf = detectar_coluna_uf(df)
-    col_pot = next((c for c in df.columns if "MdaPotenciaInstaladakW" in c or "Potencia" in c), None)
+    col_pot = detectar_coluna_potencia(df)
     col_ano = detectar_coluna_ano(df)
-    col_mes = next((c for c in df.columns if "MesReferencia" in c or "Mes" in c), None)
+    col_mes = detectar_coluna_mes(df)
+
+    df_calc = filtrar_ate_2025(df).copy()
+    df_calc[col_uf] = df_calc[col_uf].astype(str).str.strip().str.upper()
 
     if not col_pot:
-        return df[col_uf].value_counts().head(10), "Registros (coluna de potência não encontrada)"
+        serie = df_calc[col_uf].value_counts()
+        return (serie.head(top_n) if top_n else serie), "Registros (coluna de potência não encontrada)"
 
-    df_calc = df.copy()
-    # Converte formato numérico brasileiro (vírgula decimal) se vier como string
-    if df_calc[col_pot].dtype == object:
-        df_calc[col_pot] = (
-            df_calc[col_pot].astype(str).str.replace(".", "", regex=False).str.replace(",", ".", regex=False)
-        )
-    df_calc[col_pot] = pd.to_numeric(df_calc[col_pot], errors="coerce").fillna(0.0)
+    df_calc[col_pot] = converter_coluna_numerica(df_calc[col_pot])
 
-    periodo_label = "Período consolidado"
+    periodo_label = "Até 2025"
     if col_ano:
-        ultimo_ano = df_calc[col_ano].dropna().max()
+        df_calc[col_ano] = pd.to_numeric(df_calc[col_ano], errors="coerce")
+        ultimo_ano = int(df_calc[col_ano].dropna().max())
         df_calc = df_calc[df_calc[col_ano] == ultimo_ano]
-        periodo_label = f"Ano {int(ultimo_ano)}"
+        periodo_label = f"Ano {ultimo_ano}"
         if col_mes:
-            ultimo_mes = df_calc[col_mes].dropna().max()
+            df_calc[col_mes] = pd.to_numeric(df_calc[col_mes], errors="coerce")
+            ultimo_mes = int(df_calc[col_mes].dropna().max())
             df_calc = df_calc[df_calc[col_mes] == ultimo_mes]
-            periodo_label = f"{int(ultimo_mes):02d}/{int(ultimo_ano)}"
+            periodo_label = f"{ultimo_mes:02d}/{ultimo_ano}"
 
     # Converte kW para MW (/ 1000)
-    ranking_mw = (df_calc.groupby(col_uf)[col_pot].sum() / 1000.0).sort_values(ascending=False).head(10)
+    ranking_mw = (df_calc.groupby(col_uf)[col_pot].sum() / 1000.0).sort_values(ascending=False)
+    if top_n:
+        ranking_mw = ranking_mw.head(top_n)
     return ranking_mw, periodo_label
 
 st.session_state.setdefault("dados_usuario", None)
 st.session_state.setdefault("historico_ia", [])
 
 # ==============================================================================
-# PÁGINA 1: DASHBOARD EXECUTIVO
+# PÁGINA 1: DASHBOARD EXECUTIVO (IA)
 # ==============================================================================
 def pagina_dashboard_executivo():
-    st.title("🌱 Dashboard Executivo: Inteligência em Energia Renovável")
-    st.markdown("**Ciclo Completo TDSP:** Aquisição de Dados (ANEEL + Web Scraping UFPR) $\\rightarrow$ Processamento via API (`FastAPI`) $\\rightarrow$ Insights com Modelos Locais (`PTT5` & `DistilBERT`).")
+    st.title("⚡ Dashboard Executivo: Inteligência em Energia Renovável")
+    st.markdown("**Ciclo Completo TDSP (Base Consolidada até 2025):** Aquisição de Dados (ANEEL + Web Scraping UFPR) $\\rightarrow$ Processamento via API (`FastAPI`) $\\rightarrow$ Insights com Modelos Locais (`PTT5` & `DistilBERT`).")
 
     df1, df2 = carregar_dados()
     texto_ufpr = carregar_texto_scraping()
@@ -145,8 +230,8 @@ def pagina_dashboard_executivo():
 
     st.subheader("1. Monitoramento do Pipeline de Dados e Modelos")
     k1, k2, k3, k4 = st.columns(4)
-    k1.metric("Registros Históricos (ANEEL)", f"{len(df1):,}".replace(",", "."))
-    k2.metric("Empreendimentos SIGA", f"{len(df2):,}".replace(",", "."))
+    k1.metric("Registros Históricos (até 2025)", f"{len(df1):,}".replace(",", "."))
+    k2.metric("Empreendimentos SIGA (até 2025)", f"{len(df2):,}".replace(",", "."))
     k3.metric("Corpus Científico (UFPR)", f"{len(texto_ufpr):,} chars".replace(",", "."))
 
     if api_online:
@@ -164,11 +249,11 @@ def pagina_dashboard_executivo():
     with col_graf1:
         st.subheader("2. Top 10 Estados por Potência Instalada (MW)")
         if not df1.empty:
-            ranking_mw, periodo_ref = obter_potencia_recente_por_uf(df1)
-            st.bar_chart(ranking_mw, color="#2E7D32")
-            st.caption(f"Soma de `MdaPotenciaInstaladakW` convertida em Megawatts (MW) no mês mais recente ({periodo_ref}).")
+            ranking_mw, periodo_ref = obter_potencia_recente_por_uf(df1, top_n=10)
+            st.bar_chart(ranking_mw, color="#FFB300")
+            st.caption(f"Soma de `MdaPotenciaInstaladakW` convertida em Megawatts (MW) no fechamento mais recente até 2025 ({periodo_ref}).")
         else:
-            st.warning("Base da ANEEL não encontrada em 'data/'.")
+            st.warning(f"Base `{CAMINHO_CAPACIDADE}` não encontrada ou vazia. Verifique a pasta `data/`.")
 
     with col_graf2:
         st.subheader("3. Métricas Medidas das Inferências de IA")
@@ -187,34 +272,27 @@ def pagina_dashboard_executivo():
     with col_int1:
         fonte_contexto = st.radio(
             "Fonte de dados para alimentar a IA:",
-            ["Artigo Científico Raspado (UFPR)", "Cenário Regional (Base ANEEL)", "Texto Personalizado (ESG/Energia)"],
+            ["Artigo Científico Raspado (UFPR)", "Cenário Regional (Base ANEEL 2025)", "Texto Personalizado (ESG/Energia)"],
         )
         uf_escolhida = "BA"
-        if fonte_contexto == "Cenário Regional (Base ANEEL)" and not df1.empty:
+        if fonte_contexto == "Cenário Regional (Base ANEEL 2025)" and not df1.empty:
             col_uf = detectar_coluna_uf(df1)
-            ufs_disp = sorted(df1[col_uf].dropna().unique())
+            ufs_disp = sorted(df1[col_uf].dropna().astype(str).str.strip().unique())
             uf_escolhida = st.selectbox("Escolha a UF para diagnóstico:", ufs_disp, index=ufs_disp.index("BA") if "BA" in ufs_disp else 0)
 
     with col_int2:
         if fonte_contexto == "Artigo Científico Raspado (UFPR)":
             texto_base = texto_ufpr[:1200] if texto_ufpr else TEXTO_FALLBACK_ARTIGO
-        elif fonte_contexto == "Cenário Regional (Base ANEEL)" and not df1.empty:
-            ranking_completo, periodo_ref = obter_potencia_recente_por_uf(df1)
-            col_uf = detectar_coluna_uf(df1)
-            col_pot = next((c for c in df1.columns if "MdaPotenciaInstaladakW" in c or "Potencia" in c), None)
-            pot_uf_mw = 0.0
-            if col_pot:
-                sub_uf = df1[df1[col_uf] == uf_escolhida].copy()
-                if sub_uf[col_pot].dtype == object:
-                    sub_uf[col_pot] = sub_uf[col_pot].astype(str).str.replace(".", "", regex=False).str.replace(",", ".", regex=False)
-                pot_uf_mw = pd.to_numeric(sub_uf[col_pot], errors="coerce").dropna().iloc[-1] / 1000.0 if not sub_uf.empty else 0.0
+        elif fonte_contexto == "Cenário Regional (Base ANEEL 2025)" and not df1.empty:
+            ranking_completo, periodo_ref = obter_potencia_recente_por_uf(df1, top_n=None)
+            pot_uf_mw = float(ranking_completo.get(uf_escolhida, 0.0))
 
             texto_base = (
-                f"O estado de {uf_escolhida} registra aproximadamente {pot_uf_mw:,.1f} MW de capacidade instalada "
-                f"acumulada na base oficial da ANEEL ({periodo_ref}), demonstrando forte potencial para expansão "
-                f"de fontes renováveis como solar fotovoltaica e eólica. A adoção de geração distribuída reduz "
-                f"custos tarifários residenciais, mitiga emissões de carbono e fortalece a segurança energética "
-                f"alinhada aos ODS 7 e 13."
+                f"No fechamento de {periodo_ref}, o estado de {uf_escolhida} registra aproximadamente "
+                f"{pot_uf_mw:,.1f} MW de potência instalada na base oficial da ANEEL, demonstrando "
+                f"relevante potencial para expansão de fontes renováveis como solar fotovoltaica e eólica. "
+                f"A adoção de geração distribuída reduz custos tarifários residenciais, mitiga emissões "
+                f"de carbono e fortalece a segurança energética alinhada aos ODS 7, 12 e 13."
             ).replace(",", ".")
         else:
             texto_base = "Investimentos em governança ambiental e transição para matriz solar reduzem riscos regulatórios e custos operacionais."
@@ -260,14 +338,231 @@ def pagina_dashboard_executivo():
                             st.info(f"**Sentimento Detectado:** {classe} ({res_sent['confianca_percentual']} de confiança)\n\n{rec}")
 
 # ==============================================================================
-# PÁGINA 2: VISUALIZAÇÃO E FILTROS DE DADOS (ANEEL)
+# PÁGINA 2: ANÁLISE 1 — EVOLUÇÃO NO USO DE ENERGIAS RENOVÁVEIS (ATÉ 2025)
+# ==============================================================================
+def pagina_evolucao_renovaveis():
+    st.title("📈 Evolução no Uso de Energias Renováveis no Brasil (até 2025)")
+    st.markdown("Análise histórica da **soma anual da potência instalada** até o fechamento consolidado de **2025**, destacando o avanço das fontes renováveis na matriz elétrica nacional.")
+
+    df1, _ = carregar_dados()
+
+    if not df1.empty:
+        col_ano = detectar_coluna_ano(df1)
+        col_pot = detectar_coluna_potencia(df1)
+        col_fonte = next((c for c in df1.columns if any(k in _normalizar_texto(c) for k in ("nomfonte", "fonte", "combustivel", "tipo"))), None)
+
+        df_hist = df1.copy()
+        if col_ano and col_pot:
+            df_hist[col_ano] = pd.to_numeric(df_hist[col_ano], errors="coerce")
+            df_hist = df_hist[df_hist[col_ano] <= 2025]
+            df_hist[col_pot] = converter_coluna_numerica(df_hist[col_pot])
+
+            # Filtra fontes renováveis caso a base possua coluna de identificação de fonte
+            if col_fonte:
+                renovaveis_kw = ("solar", "eolica", "eólica", "hidr", "biomassa", "ufv", "eol", "uhe", "pch", "cgh", "ute")
+                mask_renov = df_hist[col_fonte].astype(str).apply(
+                    lambda x: any(r in _normalizar_texto(x) for r in ("solar", "eolica", "hidr", "biomassa", "ufv", "eol", "uhe", "pch", "cgh"))
+                )
+                if mask_renov.any():
+                    df_hist = df_hist[mask_renov]
+
+            # Soma total das potências em cada ano (convertida de kW para MW)
+            serie_anual_mw = (df_hist.groupby(col_ano)[col_pot].sum() / 1000.0).sort_index()
+            serie_anual_mw.index = serie_anual_mw.index.astype(int).astype(str)
+
+            if len(serie_anual_mw) >= 2:
+                pot_inicial = serie_anual_mw.iloc[0]
+                pot_final = serie_anual_mw.iloc[-1]
+                crescimento_pct = ((pot_final - pot_inicial) / pot_inicial * 100) if pot_inicial > 0 else 0.0
+
+                m1, m2, m3 = st.columns(3)
+                m1.metric(f"Soma Inicial ({serie_anual_mw.index[0]})", f"{pot_inicial:,.1f} MW".replace(",", "."))
+                m2.metric(f"Soma Consolidada ({serie_anual_mw.index[-1]})", f"{pot_final:,.1f} MW".replace(",", "."))
+                m3.metric("Crescimento no Período", f"+{crescimento_pct:.1f}%")
+
+            st.subheader("Trajetória Anual: Soma da Potência Instalada (MW) — até 2025")
+            st.line_chart(serie_anual_mw, color="#2E7D32")
+
+            if col_fonte:
+                st.subheader("Soma por Fonte Energética Renovável (Ano de 2025)")
+                df_2025 = df_hist[pd.to_numeric(df_hist[col_ano], errors="coerce") == 2025]
+                if not df_2025.empty:
+                    por_fonte_mw = (df_2025.groupby(col_fonte)[col_pot].sum() / 1000.0).sort_values(ascending=False)
+                    st.bar_chart(por_fonte_mw, color="#FFB300")
+    else:
+        st.warning("Base `capacidade-instalada-geracao-uf.csv` não carregada para plotar a série histórica.")
+
+    st.divider()
+    st.subheader("Principais Achados da Análise de Evolução")
+    c1, c2 = st.columns(2)
+    with c1:
+        st.info(
+            "**1. Descentralização e Protagonismo Solar e Eólico:**\n\n"
+            "Até 2025, observa-se uma mudança estrutural na matriz elétrica brasileira: além das grandes "
+            "hidrelétricas, a geração eólica centralizada e a energia solar fotovoltaica (tanto em usinas "
+            "de grande porte quanto em geração distribuída residencial e comercial) tornaram-se os principais "
+            "vetores de expansão de potência instalada no país."
+        )
+    with c2:
+        st.success(
+            "**2. Segurança Hídrica e Redução de Emissões (ODS 7 e 13):**\n\n"
+            "O crescimento contínuo da capacidade renovável até 2025 reduziu a dependência do acionamento de "
+            "termelétricas fósseis em períodos de estiagem, barateando o custo marginal de operação e "
+            "ampliando o acesso dos cidadãos à autoprodução de energia limpa."
+        )
+
+# ==============================================================================
+# PÁGINA 3: ANÁLISE 2 — LUGARES COM GRANDES OPORTUNIDADES DE ENERGIA RENOVÁVEL
+# ==============================================================================
+def pagina_oportunidades_regionais():
+    st.title("🗺️ Lugares com Grandes Oportunidades de Energia Renovável")
+    st.markdown("Mapeamento estratégico dos **5 estados com maior média de potência instalada** no ano de **2025** (`MdaPotenciaInstaladakW` convertida em MW), destacando as regiões com maior potencial de expansão.")
+
+    df1, _ = carregar_dados()
+
+    if not df1.empty:
+        col_uf = detectar_coluna_uf(df1)
+        col_ano = detectar_coluna_ano(df1)
+        col_pot = detectar_coluna_potencia(df1)
+
+        df_2025 = df1.copy()
+        if col_ano:
+            df_2025[col_ano] = pd.to_numeric(df_2025[col_ano], errors="coerce")
+            df_2025 = df_2025[df_2025[col_ano] == 2025]
+
+        if col_pot and not df_2025.empty:
+            df_2025[col_uf] = df_2025[col_uf].astype(str).str.strip().str.upper()
+            df_2025[col_pot] = converter_coluna_numerica(df_2025[col_pot])
+
+            # Calcula a MÉDIA da potência instalada por UF em 2025 (convertida de kW para MW)
+            top5_media_2025 = (df_2025.groupby(col_uf)[col_pot].mean() / 1000.0).sort_values(ascending=False).head(5)
+
+            st.subheader("🏆 Top 5 Estados — Maior Média de Potência Instalada em 2025")
+            cols_top5 = st.columns(5)
+            for idx, (uf, val_mw) in enumerate(top5_media_2025.items()):
+                cols_top5[idx].metric(
+                    label=f"{idx + 1}º Lugar — {uf}",
+                    value=f"{val_mw:,.2f} MW".replace(",", "."),
+                )
+        else:
+            st.warning("Não foram encontrados registros válidos de potência instalada para o ano de 2025.")
+    else:
+        st.warning("Base `capacidade-instalada-geracao-uf.csv` não encontrada na pasta `data/`.")
+
+    st.divider()
+    st.subheader("Diagnóstico Territorial e Recomendações do Plano de Ação")
+
+    reg1, reg2, reg3 = st.columns(3)
+    with reg1:
+        st.success(
+            "**☀️ & 💨 Nordeste (BA, RN, CE, PI, PE):**\n\n"
+            "* **Vocação:** Maior potencial eólico onshore/offshore do país e altíssima irradiação solar durante todo o ano.\n"
+            "* **Oportunidade:** Expansão de consórcios solares comunitários, hidrogênio verde e atração de indústrias eletrointensivas."
+        )
+    with reg2:
+        st.info(
+            "**☀️ Sudeste e Centro-Oeste (MG, SP, GO, MT):**\n\n"
+            "* **Vocação:** Elevada demanda residencial, comercial e agroindustrial combinada a forte incidência solar.\n"
+            "* **Oportunidade:** Alta viabilidade econômica para telhados solares residenciais (geração distribuída), fazendas solares e eletrificação rural."
+        )
+    with reg3:
+        st.warning(
+            "**🌱 Norte e Sul (PA, AM, RS, PR, SC):**\n\n"
+            "* **Vocação:** No Norte, substituição de geradores a diesel em sistemas isolados por sistemas solares híbridos com baterias; no Sul, aproveitamento eólico e solar complementar.\n"
+            "* **Oportunidade:** Políticas públicas de microcrédito e isenção tarifária para acelerar a transição energética local."
+            "* **Oportunidade:** Políticas públicas de microcrédito e isenção tarifária para acelerar a transição energética local."
+        )
+
+# ==============================================================================
+# PÁGINA 4: VISUALIZAÇÃO E FILTROS DE DADOS (ANEEL)
 # ==============================================================================
 def pagina_visualizacao():
-    st.title("📊 Exploração Granular das Bases (ANEEL)")
+    st.title("📊 Exploração Granular das Bases (ANEEL até 2025)")
     df_energia1, df_energia2 = carregar_dados()
 
     if df_energia1.empty and df_energia2.empty:
-        st.error("Arquivos CSV não encontrados na pasta 'data/'.")
+        st.error("Arquivos CSV não encontrados na pasta 'data/'. Verifique se os arquivos existem.")
+        return
+
+    tabela_selecionada = st.radio(
+        "Selecione a base de dados para análise:",
+        ["Capacidade Instalada por UF", "Empreendimentos de Geração Diária"],
+        horizontal=True,
+    )
+
+    if tabela_selecionada == "Capacidade Instalada por UF" and not df_energia1.empty:
+        coluna_uf = detectar_coluna_uf(df_energia1)
+        coluna_ano = detectar_coluna_ano(df_energia1)
+        coluna_pot = detectar_coluna_potencia(df_energia1)
+
+        # --- NOVO BLOCO: Ranking de Maior Média (Mda) por Ano ---
+        if coluna_ano and coluna_pot:
+            st.subheader("🏅 Estados com Maior Média de Potência Instalada (`MdaPotenciaInstaladakW`) por Ano")
+            df_mda = df_energia1.copy()
+            df_mda[coluna_ano] = pd.to_numeric(df_mda[coluna_ano], errors="coerce").dropna().astype(int)
+            df_mda[coluna_pot] = converter_coluna_numerica(df_mda[coluna_pot])
+
+            anos_disponiveis = sorted(df_mda[coluna_ano].dropna().unique(), reverse=True)
+            col_filtro_ano, col_tabela_mda = st.columns([1, 2])
+
+            with col_filtro_ano:
+                ano_ranking = st.selectbox(
+                    "Selecione o Ano para o Ranking de Média:",
+                    options=anos_disponiveis,
+                    index=0,
+                )
+                top_qtd = st.slider("Quantidade de estados no ranking:", min_value=3, max_value=27, value=5)
+
+            with col_tabela_mda:
+                df_ano_sel = df_mda[df_mda[coluna_ano] == ano_ranking]
+                ranking_mda = (
+                    df_ano_sel.groupby(coluna_uf)[coluna_pot]
+                    .mean()
+                    .sort_values(ascending=False)
+                    .head(top_qtd)
+                    .reset_index()
+                )
+                ranking_mda.columns = ["UF", "Média Potência Instalada (kW)"]
+                ranking_mda["Média Potência Instalada (MW)"] = (ranking_mda["Média Potência Instalada (kW)"] / 1000.0).round(2)
+                ranking_mda.index = range(1, len(ranking_mda) + 1)
+                st.dataframe(ranking_mda, use_container_width=True)
+
+            st.divider()
+
+        # --- EXPLORAÇÃO COMPLETA DA TABELA ---
+        st.subheader("🔎 Consulta Detalhada de Registros")
+        col1, col2 = st.columns(2)
+
+        with col1:
+            ufs_sel = st.multiselect("Filtrar por Estado (UF):", options=sorted(df_energia1[coluna_uf].dropna().astype(str).unique()))
+        with col2:
+            anos_sel = (
+                st.multiselect(f"Filtrar por Ano de Referência ({coluna_ano} <= 2025):", options=sorted(df_energia1[coluna_ano].dropna().unique()))
+                if coluna_ano else []
+            )
+
+        mascara = pd.Series(True, index=df_energia1.index)
+        if ufs_sel:
+            mascara &= df_energia1[coluna_uf].astype(str).isin(ufs_sel)
+        if anos_sel and coluna_ano:
+            mascara &= df_energia1[coluna_ano].isin(anos_sel)
+
+        df_filtrado = df_energia1[mascara]
+        st.metric("Total de Registros Filtrados (até 2025)", len(df_filtrado))
+        st.dataframe(df_filtrado, use_container_width=True)
+
+    elif tabela_selecionada == "Empreendimentos de Geração Diária" and not df_energia2.empty:
+        coluna_uf2 = detectar_coluna_uf(df_energia2)
+        ufs_sel2 = st.multiselect("Filtrar por Estado (UF):", options=sorted(df_energia2[coluna_uf2].dropna().astype(str).unique()))
+        df_filtrado2 = df_energia2[df_energia2[coluna_uf2].astype(str).isin(ufs_sel2)] if ufs_sel2 else df_energia2
+
+        st.metric("Total de Empreendimentos Filtrados", len(df_filtrado2))
+        st.dataframe(df_filtrado2, use_container_width=True)
+    st.title("📊 Exploração Granular das Bases (ANEEL até 2025)")
+    df_energia1, df_energia2 = carregar_dados()
+
+    if df_energia1.empty and df_energia2.empty:
+        st.error("Arquivos CSV não encontrados na pasta 'data/'. Verifique se os arquivos existem.")
         return
 
     tabela_selecionada = st.radio(
@@ -282,34 +577,51 @@ def pagina_visualizacao():
         coluna_ano = detectar_coluna_ano(df_energia1)
 
         with col1:
-            ufs_sel = st.multiselect("Filtrar por Estado (UF):", options=sorted(df_energia1[coluna_uf].dropna().unique()))
+            ufs_sel = st.multiselect("Filtrar por Estado (UF):", options=sorted(df_energia1[coluna_uf].dropna().astype(str).unique()))
         with col2:
             anos_sel = (
-                st.multiselect(f"Filtrar por Ano de Referência ({coluna_ano}):", options=sorted(df_energia1[coluna_ano].dropna().unique()))
+                st.multiselect(f"Filtrar por Ano de Referência ({coluna_ano} <= 2025):", options=sorted(df_energia1[coluna_ano].dropna().unique()))
                 if coluna_ano else []
             )
 
         mascara = pd.Series(True, index=df_energia1.index)
         if ufs_sel:
-            mascara &= df_energia1[coluna_uf].isin(ufs_sel)
+            mascara &= df_energia1[coluna_uf].astype(str).isin(ufs_sel)
         if anos_sel and coluna_ano:
             mascara &= df_energia1[coluna_ano].isin(anos_sel)
 
         df_filtrado = df_energia1[mascara]
-        st.metric("Total de Registros Filtrados", len(df_filtrado))
+        st.metric("Total de Registros Filtrados (até 2025)", len(df_filtrado))
         st.dataframe(df_filtrado, use_container_width=True)
 
     elif tabela_selecionada == "Empreendimentos de Geração Diária" and not df_energia2.empty:
         coluna_uf2 = detectar_coluna_uf(df_energia2)
-        ufs_sel2 = st.multiselect("Filtrar por Estado (UF):", options=sorted(df_energia2[coluna_uf2].dropna().unique()))
-        df_filtrado2 = df_energia2[df_energia2[coluna_uf2].isin(ufs_sel2)] if ufs_sel2 else df_energia2
+        ufs_sel2 = st.multiselect("Filtrar por Estado (UF):", options=sorted(df_energia2[coluna_uf2].dropna().astype(str).unique()))
+        df_filtrado2 = df_energia2[df_energia2[coluna_uf2].astype(str).isin(ufs_sel2)] if ufs_sel2 else df_energia2
 
         st.metric("Total de Empreendimentos Filtrados", len(df_filtrado2))
         st.dataframe(df_filtrado2, use_container_width=True)
 
 # ==============================================================================
-# PÁGINA 3: UPLOAD E DOWNLOAD
+# PÁGINA 5: UPLOAD E DOWNLOAD
 # ==============================================================================
+def ler_upload_robusto(arquivo_upload) -> pd.DataFrame:
+    """Lê arquivos CSV enviados pelo usuário testando separadores (';' ou ',') e encodings."""
+    for enc in ("utf-8-sig", "utf-8", "latin1", "cp1252"):
+        for sep in (";", ","):
+            try:
+                arquivo_upload.seek(0)
+                df = pd.read_csv(arquivo_upload, encoding=enc, sep=sep, low_memory=False)
+                if df.shape[1] > 1:
+                    df.columns = [str(c).strip() for c in df.columns]
+                    return df
+            except Exception:
+                continue
+
+    # Fallback com detecção automática via engine Python caso haja linhas irregulares
+    arquivo_upload.seek(0)
+    return pd.read_csv(arquivo_upload, sep=None, engine="python", on_bad_lines="skip")
+
 def pagina_upload_download():
     st.title("📂 Serviço de Upload e Download")
     df_energia1, _ = carregar_dados()
@@ -319,28 +631,31 @@ def pagina_upload_download():
         st.subheader("Upload de Dados Complementares")
         arquivo_upload = st.file_uploader("Envie um arquivo CSV para análise na sessão", type=["csv"])
         if arquivo_upload is not None:
-            st.session_state.dados_usuario = pd.read_csv(arquivo_upload)
-            st.success("Arquivo carregado e persistido no Session State!")
+            try:
+                st.session_state.dados_usuario = ler_upload_robusto(arquivo_upload)
+                st.success(f"Arquivo carregado com sucesso ({len(st.session_state.dados_usuario)} linhas)!")
+            except Exception as exc:
+                st.error(f"Não foi possível interpretar o CSV enviado: {exc}")
 
         if st.session_state.dados_usuario is not None:
             st.write("Pré-visualização dos dados carregados:")
             st.dataframe(st.session_state.dados_usuario.head(), use_container_width=True)
 
     with col2:
-        st.subheader("Exportação de Dados Tratados")
-        st.write("Baixe a base consolidada de capacidade instalada da ANEEL.")
+        st.subheader("Exportação de Dados Tratados (até 2025)")
+        st.write("Baixe a base consolidada de capacidade instalada da ANEEL filtrada até 2025.")
         if not df_energia1.empty:
             st.download_button(
-                label="📥 Baixar Base Capacidade por UF (CSV)",
-                data=df_energia1.to_csv(index=False).encode("utf-8"),
-                file_name="capacidade_geracao_aneel.csv",
+                label="📥 Baixar Base Capacidade por UF 2025 (CSV)",
+                data=df_energia1.to_csv(index=False, sep=";").encode("utf-8-sig"),
+                file_name="capacidade_geracao_aneel_ate_2025.csv",
                 mime="text/csv",
             )
         else:
             st.warning("Base de dados não disponível para exportação.")
 
 # ==============================================================================
-# PÁGINA 4: NUVEM DE PALAVRAS (WEB SCRAPING)
+# PÁGINA 6: NUVEM DE PALAVRAS (WEB SCRAPING)
 # ==============================================================================
 def pagina_nuvem_palavras():
     st.title("☁️ Análise Textual (Web Scraping - UFPR)")
@@ -352,7 +667,7 @@ def pagina_nuvem_palavras():
             from wordcloud import WordCloud
             import matplotlib.pyplot as plt
 
-            wordcloud = WordCloud(width=900, height=400, background_color="white", colormap="Greens").generate(texto_web)
+            wordcloud = WordCloud(width=900, height=400, background_color="white", colormap="YlOrBr").generate(texto_web)
             fig, ax = plt.subplots(figsize=(10, 4))
             ax.imshow(wordcloud, interpolation="bilinear")
             ax.axis("off")
@@ -366,7 +681,7 @@ def pagina_nuvem_palavras():
         st.error("Arquivo 'data/textos_web.txt' não encontrado ou vazio. Execute `python scrapping.py`.")
 
 # ==============================================================================
-# PÁGINA 5: LABORATÓRIO DETALHADO DE IA
+# PÁGINA 7: LABORATÓRIO DETALHADO DE IA
 # ==============================================================================
 def pagina_llm_api():
     st.title("🤖 Modelos Locais de IA (FastAPI + HuggingFace)")
@@ -432,7 +747,9 @@ def pagina_llm_api():
                         st.json(dados)
 
 pg = st.navigation([
-    st.Page(pagina_dashboard_executivo, title="Dashboard Executivo (IA)", icon="🌱"),
+    st.Page(pagina_dashboard_executivo, title="Dashboard Executivo (IA)", icon="⚡"),
+    st.Page(pagina_evolucao_renovaveis, title="Evolução das Renováveis", icon="📈"),
+    st.Page(pagina_oportunidades_regionais, title="Oportunidades Regionais", icon="🗺️"),
     st.Page(pagina_visualizacao, title="Exploração ANEEL", icon="📊"),
     st.Page(pagina_upload_download, title="Upload & Download", icon="📂"),
     st.Page(pagina_nuvem_palavras, title="Nuvem de Palavras", icon="☁️"),

@@ -79,8 +79,19 @@ app = FastAPI(
 
 @lru_cache(maxsize=1)
 def _ler_csv_capacidade_cached(mtime: float) -> pd.DataFrame:
-    df = pd.read_csv(CAMINHO_CSV_CAPACIDADE, encoding="latin1", sep=";")
-    return df.where(pd.notnull(df), None)
+    for enc in ("latin1", "utf-8-sig", "utf-8"):
+        try:
+            df = pd.read_csv(CAMINHO_CSV_CAPACIDADE, encoding=enc, sep=";", low_memory=False)
+            if df.shape[1] > 1:
+                df.columns = [str(c).strip() for c in df.columns]
+                col_ano = next((c for c in df.columns if "AnoReferencia" in c or "Ano" in c), None)
+                if col_ano:
+                    anos_num = pd.to_numeric(df[col_ano], errors="coerce")
+                    df = df[anos_num <= 2025]
+                return df.where(pd.notnull(df), None)
+        except Exception:
+            continue
+    return pd.DataFrame()
 
 # ==============================================================================
 # SCHEMAS PYDANTIC
